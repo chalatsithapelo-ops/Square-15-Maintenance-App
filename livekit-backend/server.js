@@ -1901,10 +1901,24 @@ async function executeBookingAction({ firestore, action, actorUid, actorRole, pa
         },
         data: toStringMap(data),
         android: { priority: 'high', notification: { channelId: cId } },
+        apns: {
+          headers: { 'apns-priority': '10' },
+          payload: { aps: { sound: 'default', badge: 1 } },
+        },
       });
 
       // Auto-heal: detect stale tokens in the per-token response and remove them
       // from any user/artisan/admin doc that stored them.
+      try {
+        const failCodes = {};
+        (resp.responses || []).forEach((r) => {
+          if (r && !r.success && r.error) {
+            const c = String(r.error.code || 'unknown');
+            failCodes[c] = (failCodes[c] || 0) + 1;
+          }
+        });
+        if (Object.keys(failCodes).length) console.warn('[fcm] push failures by reason:', JSON.stringify(failCodes));
+      } catch (_) {}
       try {
         const stale = [];
         (resp.responses || []).forEach((r, idx) => {
