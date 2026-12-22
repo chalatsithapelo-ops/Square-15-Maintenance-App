@@ -6658,6 +6658,29 @@ async function executeBookingAction({ firestore, action, actorUid, actorRole, pa
     }
     const curStatus = String(bookingData.status || '').trim().toLowerCase();
     if (curStatus === 'completed' || curStatus === 'closed') {
+      // Already complete: still record a rating the client has not given yet.
+      const lateRating = Number(payload.rating);
+      if (Number.isFinite(lateRating) && lateRating >= 1 && lateRating <= 5) {
+        const lateReview = String(payload.review || payload.comment || '').trim();
+        const lateBatch = firestore.batch();
+        lateBatch.set(bookingRef, { rating: lateRating, review: lateReview, rated_at: now, updated_at: now }, { merge: true });
+        if (tmId) {
+          lateBatch.set(firestore.collection('tasksManagement').doc(tmId),
+            { rating: String(lateRating), user_comment: lateReview, updated_at: now }, { merge: true });
+        }
+        await lateBatch.commit();
+        try {
+          if (artisanId) {
+            const pd = await getServiceProviderDocByAnyId(artisanId);
+            if (pd && pd.exists) {
+              await firestore.collection('serviceProvider').doc(pd.id).collection('reviews').doc(bookingId).set({
+                booking_id: bookingId, user_id: actorUid, rating: lateRating, review: lateReview, created_at: now,
+              });
+            }
+          }
+        } catch (e) { console.warn('[confirm_job_complete] late review:', e.message); }
+        return { ok: true, status: 200, data: { already: true, rated: true, booking_id: bookingId } };
+      }
       return { ok: true, status: 200, data: { already: true, message: 'This job is already marked complete.' } };
     }
     // Only confirm once the artisan has actually worked on / finished the job.
