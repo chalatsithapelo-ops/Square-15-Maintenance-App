@@ -1956,6 +1956,22 @@ async function executeBookingAction({ firestore, action, actorUid, actorRole, pa
     }
   }
 
+  // An account that is both artisan and admin keeps the ADMIN app's token on its users doc,
+  // so artisan pushes must only use the serviceProvider tokens for such accounts.
+  async function getUserTokensForArtisanPush(uid) {
+    const id = String(uid || '').trim();
+    if (!id) return [];
+    try {
+      const snap = await firestore.collection('users').doc(id).get();
+      if (!snap.exists) return [];
+      const d = snap.data() || {};
+      if (d.isAdmin === true) return [];
+      return collectTokensFromDocData(d);
+    } catch (e) { console.warn('\u26a0\ufe0f getUserTokensForArtisanPush:', e.message);
+      return [];
+    }
+  }
+
   async function _writeNotificationImpl({ userId, userType, title, message, data, sendPush }) {
     const uid = String(userId || '').trim();
     const utype = String(userType || '').trim().toLowerCase();
@@ -2001,7 +2017,7 @@ async function executeBookingAction({ firestore, action, actorUid, actorRole, pa
             }
           } catch (e) { console.warn('\u26a0\ufe0f FCM token collection:', e.message); }
           // Also try user doc tokens for artisans (they may also have a users doc)
-          for (const t of await getUserTokens(uid)) {
+          for (const t of await getUserTokensForArtisanPush(uid)) {
             if (!tokens.includes(t)) tokens.push(t);
           }
         }
@@ -2079,7 +2095,7 @@ async function executeBookingAction({ firestore, action, actorUid, actorRole, pa
         }
       }
       if (primaryUid) {
-        for (const t of await getUserTokens(primaryUid)) {
+        for (const t of await getUserTokensForArtisanPush(primaryUid)) {
           if (!seen.has(t)) {
             seen.add(t);
             tokens.push(t);
@@ -8910,6 +8926,8 @@ app.post('/api/notifications/send', authMiddleware, assistantLimiter, async (req
           const snap = await db.collection(col).doc(recipientId).get();
           if (!snap.exists) continue;
           const dd = snap.data() || {};
+          // Artisan+admin accounts hold the admin app's token on the users doc; skip it for artisan pushes.
+          if (col === 'users' && String(userType || '').toLowerCase() === 'artisan' && dd.isAdmin === true) continue;
           for (const f of _tokenFields) {
             const t = String(dd[f] || '').trim();
             if (t) _tokenSet.add(t);
