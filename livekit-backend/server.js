@@ -8880,6 +8880,79 @@ app.post('/api/admin/fix/service-provider-uid-mapping', async (req, res) => {
   });
 });
 
+// -- Authenticated relay: app -> WhatsApp bot --
+// The apps must NOT ship the bot's internal secret in their binaries (it also
+// guards the bot's debug endpoints). Instead the apps call this endpoint with
+// their Firebase ID token; we verify the caller is a party to the booking (or an
+// admin) and forward to the bot with the server-held secret.
+const WA_RELAY_PATHS = new Set([
+  '/api/artisan-accepted',
+  '/api/job-status-update',
+  '/api/booking-status-update',
+  '/api/payment-confirmed',
+]);
+app.post('/api/wa-relay', authMiddleware, assistantLimiter, async (req, res) => {
+  try {
+    initFirebaseIfPossible();
+    if (firebaseInitError) return res.status(503).json({ error: 'Firebase not configured on backend' });
+    const { path: relayPath, payload } = req.body || {};
+    if (!WA_RELAY_PATHS.has(String(relayPath || ''))) {
+      return res.status(400).json({ error: 'path not allowed' });
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return res.status(400).json({ error: 'payload required' });
+    }
+    const bookingId = String(payload.bookingId || '').trim();
+    if (!bookingId || bookingId.length > 200) return res.status(400).json({ error: 'bookingId required' });
+
+    const uid = req.user.uid;
+    const firestore = admin.firestore();
+    let allowed = false;
+    const role = await resolveRole({ firestore, uid, decodedToken: req.user });
+    if (role === 'admin') allowed = true;
+
+    if (!allowed) {
+      // Caller must appear (as a value, in a list, or one level nested) in the booking docs.
+      const mainId = bookingId.includes('_') ? bookingId.split('_')[0] : bookingId;
+      if (bookingId.endsWith('_' + uid)) allowed = true;
+      const holdsUid = (v, depth) => {
+        if (v === uid) return true;
+        if (depth > 1 || v == null) return false;
+        if (Array.isArray(v)) return v.some((x) => holdsUid(x, depth + 1));
+        if (typeof v === 'object' && typeof v.toDate !== 'function') {
+          return Object.values(v).some((x) => holdsUid(x, depth + 1));
+        }
+        return false;
+      };
+      const ids = Array.from(new Set([mainId, bookingId]));
+      for (const col of ['futureBookings', 'tasksManagement', 'bookings']) {
+        if (allowed) break;
+        for (const id of ids) {
+          const snap = await firestore.collection(col).doc(id).get().catch(() => null);
+          if (snap && snap.exists && holdsUid(snap.data() || {}, 0)) { allowed = true; break; }
+        }
+      }
+    }
+    if (!allowed) return res.status(403).json({ error: 'Not a party to this booking' });
+
+    const secret = (process.env.INTERNAL_API_SECRET || '').trim();
+    if (!secret) return res.status(503).json({ error: 'relay not configured' });
+    const waBot = env('WHATSAPP_BOT_URL') || 'https://square15-whatsapp-bot.onrender.com';
+    const upstream = await fetch(`${waBot}${relayPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-internal-secret': secret },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await upstream.text();
+    res.status(upstream.status);
+    try { return res.json(JSON.parse(text)); } catch (_) { return res.send(text); }
+  } catch (err) {
+    console.error('[wa-relay] error:', err.message);
+    return res.status(500).json({ error: 'relay failed' });
+  }
+});
+
 // -- Server-side FCM Notification Endpoint --
 // Replaces client-side admin SDK usage � clients call this instead of loading firebase-adminsdk.json
 app.post('/api/notifications/send', authMiddleware, assistantLimiter, async (req, res) => {
